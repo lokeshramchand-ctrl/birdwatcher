@@ -4,6 +4,7 @@ import (
 	"archive/tar"
 	"compress/gzip"
 	"context"
+	stderrors "errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -21,11 +22,6 @@ import (
 	"github.com/milvus-io/birdwatcher/states/etcd/common"
 )
 
-// defaultPprofFetchTimeout bounds each per-node fetch so a node that accepts
-// the connection but never responds cannot hang the command. It must exceed
-// the 30s default duration of the "profile" type.
-const defaultPprofFetchTimeout = 2 * time.Minute
-
 // pprofFetchOptions carries the knobs of a pprof fetch that callers (tests in
 // particular) need to control without touching process-wide state such as
 // the working directory, os.Stdout or package-level variables.
@@ -35,21 +31,29 @@ type pprofFetchOptions struct {
 	outputDir string
 	// out receives progress and failure messages.
 	out io.Writer
-	// timeout bounds each per-node fetch.
-	timeout time.Duration
 }
 
 type PprofParam struct {
 	framework.ParamBase `use:"pprof" desc:"get pprof from online components"`
 	Type                string `name:"type" default:"goroutine" desc:"pprof metric type to fetch"`
 	Port                int64  `name:"port" default:"9091" desc:"metrics port milvus component is using"`
+	// Timeout bounds each per-node fetch so a node that accepts the connection
+	// but never responds cannot hang the command. The default must exceed the
+	// 30s default duration of the "profile" type.
+	Timeout string `name:"timeout" default:"2m" desc:"timeout for fetching from ONE node, e.g. 2m / 90s; raise it for large heap dumps or slow links, keep it above 30s for the profile type"`
 }
 
 func (s *InstanceState) GetPprofCommand(ctx context.Context, p *PprofParam) error {
-	return s.fetchPprof(ctx, p, pprofFetchOptions{
-		out:     os.Stdout,
-		timeout: defaultPprofFetchTimeout,
-	})
+	return s.fetchPprof(ctx, p, pprofFetchOptions{out: os.Stdout})
+}
+
+// closeAll closes every closer in order, even after a failure, and returns all errors.
+func closeAll(closers ...io.Closer) error {
+	var errs []error
+	for _, c := range closers {
+		errs = append(errs, c.Close())
+	}
+	return stderrors.Join(errs...)
 }
 
 func (s *InstanceState) fetchPprof(ctx context.Context, p *PprofParam, opts pprofFetchOptions) error {
@@ -57,6 +61,14 @@ func (s *InstanceState) fetchPprof(ctx context.Context, p *PprofParam, opts ppro
 	case "goroutine", "heap", "profile", "allocs", "block", "mutex":
 	default:
 		return errors.New("invalid pprof metric type provided")
+	}
+
+	timeout, err := time.ParseDuration(p.Timeout)
+	if err != nil {
+		return errors.Wrapf(err, "invalid --timeout %q: expected a duration such as 2m or 90s", p.Timeout)
+	}
+	if timeout <= 0 {
+		return errors.Newf("invalid --timeout %q: must be positive", p.Timeout)
 	}
 
 	sessions, err := common.ListSessions(ctx, s.client, s.basePath)
@@ -70,16 +82,13 @@ func (s *InstanceState) fetchPprof(ctx context.Context, p *PprofParam, opts ppro
 	if err != nil {
 		return err
 	}
-	defer f.Close()
 
 	// Create new Writers for gzip and tar
 	// These writers are chained. Writing to the tar writer will
 	// write to the gzip writer which in turn will write to
 	// the "buf" writer
 	gw := gzip.NewWriter(f)
-	defer gw.Close()
 	tw := tar.NewWriter(gw)
-	defer tw.Close()
 
 	// dedup by serverID, standalone sessions shares same serverID
 	groups := lo.GroupBy(sessions, func(session *models.Session) int64 {
@@ -157,7 +166,7 @@ func (s *InstanceState) fetchPprof(ctx context.Context, p *PprofParam, opts ppro
 			// TODO add auto detection from configuration API
 			url := fmt.Sprintf("http://%s:%d/debug/pprof/%s?debug=0", addr, p.Port, p.Type)
 
-			reqCtx, cancel := context.WithTimeout(ctx, opts.timeout)
+			reqCtx, cancel := context.WithTimeout(ctx, timeout)
 			defer cancel()
 			req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, url, nil)
 			if err != nil {
@@ -167,7 +176,7 @@ func (s *InstanceState) fetchPprof(ctx context.Context, p *PprofParam, opts ppro
 			}
 
 			// #nosec
-			resp, err := (&http.Client{Timeout: opts.timeout}).Do(req)
+			resp, err := (&http.Client{Timeout: timeout}).Do(req)
 			if err != nil {
 				result.err = err
 				ch <- result
@@ -195,14 +204,19 @@ func (s *InstanceState) fetchPprof(ctx context.Context, p *PprofParam, opts ppro
 	wg.Wait()
 	close(ch)
 
+	var errs []error
 	for _, err := range <-writeErrCh {
-		fmt.Fprintln(opts.out, "failed to write pprof:", err.Error())
+		errs = append(errs, errors.Wrap(err, "failed to write pprof"))
+	}
+	// closing flushes buffered data, so a failure here means a truncated archive
+	if err := closeAll(tw, gw, f); err != nil {
+		errs = append(errs, errors.Wrapf(err, "failed to finalize archive file %s", filePath))
 	}
 
 	fmt.Fprintf(opts.out, "pprof metrics fetch done, write to archive file %s\n", filePath)
 	if len(failedNodes) > 0 {
-		fmt.Fprintf(opts.out, "failed to fetch %s pprof from %d node(s): %s\n", p.Type, len(failedNodes), strings.Join(failedNodes, ", "))
+		errs = append(errs, errors.Newf("failed to fetch %s pprof from %d node(s): %s", p.Type, len(failedNodes), strings.Join(failedNodes, ", ")))
 	}
 
-	return nil
+	return stderrors.Join(errs...)
 }

@@ -13,10 +13,12 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strconv"
 	"testing"
 	"time"
 
+	"github.com/cockroachdb/errors"
 	"github.com/stretchr/testify/require"
 
 	"github.com/milvus-io/birdwatcher/models"
@@ -76,14 +78,21 @@ func readTarEntries(t *testing.T, path string) map[string][]byte {
 // runPprof runs the pprof fetch with the archive written to dir and all
 // progress/failure messages captured in a buffer, so tests never touch the
 // process-wide working directory or os.Stdout and can run in parallel.
-func runPprof(s *InstanceState, p *PprofParam, dir string, timeout time.Duration) (string, error) {
+func runPprof(s *InstanceState, p *PprofParam, dir string) (string, error) {
 	var buf bytes.Buffer
 	err := s.fetchPprof(context.Background(), p, pprofFetchOptions{
 		outputDir: dir,
 		out:       &buf,
-		timeout:   timeout,
 	})
 	return buf.String(), err
+}
+
+// defaultPprofTimeout returns the default a user gets when omitting --timeout.
+func defaultPprofTimeout(t *testing.T) string {
+	t.Helper()
+	field, ok := reflect.TypeOf(PprofParam{}).FieldByName("Timeout")
+	require.True(t, ok)
+	return field.Tag.Get("default")
 }
 
 func TestGetPprofCommandSkipsUnreachableNode(t *testing.T) {
@@ -112,8 +121,8 @@ func TestGetPprofCommandSkipsUnreachableNode(t *testing.T) {
 	}
 
 	dir := t.TempDir()
-	out, cmdErr := runPprof(s, &PprofParam{Type: "goroutine", Port: port}, dir, defaultPprofFetchTimeout)
-	require.NoError(t, cmdErr)
+	out, cmdErr := runPprof(s, &PprofParam{Type: "goroutine", Port: port, Timeout: defaultPprofTimeout(t)}, dir)
+	require.ErrorContains(t, cmdErr, "failed to fetch goroutine pprof from 1 node(s): nodeB-2")
 
 	files, err := os.ReadDir(dir)
 	require.NoError(t, err)
@@ -131,7 +140,6 @@ func TestGetPprofCommandSkipsUnreachableNode(t *testing.T) {
 
 	require.Contains(t, out, "failed to fetch goroutine pprof from nodeB-2")
 	require.NotContains(t, out, "failed to fetch goroutine pprof from nodeA-1")
-	require.Contains(t, out, "failed to fetch goroutine pprof from 1 node(s): nodeB-2")
 }
 
 func TestGetPprofCommandTreatsNonOKStatusAsFailure(t *testing.T) {
@@ -156,8 +164,8 @@ func TestGetPprofCommandTreatsNonOKStatusAsFailure(t *testing.T) {
 	}
 
 	dir := t.TempDir()
-	out, cmdErr := runPprof(s, &PprofParam{Type: "goroutine", Port: port}, dir, defaultPprofFetchTimeout)
-	require.NoError(t, cmdErr)
+	out, cmdErr := runPprof(s, &PprofParam{Type: "goroutine", Port: port, Timeout: defaultPprofTimeout(t)}, dir)
+	require.ErrorContains(t, cmdErr, "failed to fetch goroutine pprof from 1 node(s): nodeA-1")
 
 	files, err := os.ReadDir(dir)
 	require.NoError(t, err)
@@ -167,7 +175,6 @@ func TestGetPprofCommandTreatsNonOKStatusAsFailure(t *testing.T) {
 	require.Empty(t, entries, "a non-2xx response must not be archived as real profile data")
 
 	require.Contains(t, out, "unexpected status code 500")
-	require.Contains(t, out, "failed to fetch goroutine pprof from 1 node(s): nodeA-1")
 }
 
 func TestGetPprofCommandTimesOutOnHungNode(t *testing.T) {
@@ -201,16 +208,75 @@ func TestGetPprofCommandTimesOutOnHungNode(t *testing.T) {
 	}
 	done := make(chan runResult, 1)
 	go func() {
-		out, err := runPprof(s, &PprofParam{Type: "goroutine", Port: port}, dir, 200*time.Millisecond)
+		out, err := runPprof(s, &PprofParam{Type: "goroutine", Port: port, Timeout: "200ms"}, dir)
 		done <- runResult{out: out, err: err}
 	}()
 
 	select {
 	case res := <-done:
-		require.NoError(t, res.err)
+		require.ErrorContains(t, res.err, "failed to fetch goroutine pprof from 1 node(s): nodeA-1")
 		out := res.out
 		require.Contains(t, out, "failed to fetch goroutine pprof from nodeA-1")
 	case <-time.After(10 * time.Second):
 		t.Fatal("GetPprofCommand did not return for a hung node")
 	}
+}
+
+func TestGetPprofCommandSucceedsWithRaisedTimeout(t *testing.T) {
+	t.Parallel()
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("HEAP-DATA"))
+	}))
+	defer srv.Close()
+
+	_, portStr, err := net.SplitHostPort(srv.Listener.Addr().String())
+	require.NoError(t, err)
+	port, err := strconv.ParseInt(portStr, 10, 64)
+	require.NoError(t, err)
+
+	s := &InstanceState{
+		client:   &pprofTestKV{sessions: []*models.Session{{ServerID: 1, ServerName: "nodeA", Address: srv.Listener.Addr().String()}}},
+		basePath: "by-dev/meta",
+	}
+
+	dir := t.TempDir()
+	_, err = runPprof(s, &PprofParam{Type: "heap", Port: port, Timeout: "10m"}, dir)
+	require.NoError(t, err)
+
+	files, err := os.ReadDir(dir)
+	require.NoError(t, err)
+	require.Len(t, files, 1)
+	require.Equal(t, map[string][]byte{"nodeA_1_heap": []byte("HEAP-DATA")}, readTarEntries(t, filepath.Join(dir, files[0].Name())))
+}
+
+func TestGetPprofCommandRejectsInvalidTimeout(t *testing.T) {
+	t.Parallel()
+
+	for _, timeout := range []string{"", "abc", "0s", "-1s"} {
+		dir := t.TempDir()
+		_, err := runPprof(&InstanceState{}, &PprofParam{Type: "heap", Timeout: timeout}, dir)
+		require.ErrorContains(t, err, "invalid --timeout", "timeout %q", timeout)
+
+		files, err := os.ReadDir(dir)
+		require.NoError(t, err)
+		require.Empty(t, files, "no archive should be created for timeout %q", timeout)
+	}
+}
+
+// failingFile rejects every write and close, like a file on a full disk.
+type failingFile struct{}
+
+func (failingFile) Write([]byte) (int, error) { return 0, errors.New("disk full") }
+func (failingFile) Close() error              { return errors.New("close failed") }
+
+func TestCloseAllReportsArchiveErrors(t *testing.T) {
+	t.Parallel()
+
+	gw := gzip.NewWriter(failingFile{})
+	err := closeAll(tar.NewWriter(gw), gw, failingFile{})
+	require.ErrorContains(t, err, "disk full")
+	require.ErrorContains(t, err, "close failed")
+
+	require.NoError(t, closeAll(gzip.NewWriter(io.Discard)))
 }
