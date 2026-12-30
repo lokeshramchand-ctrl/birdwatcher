@@ -31,6 +31,8 @@ type pprofFetchOptions struct {
 	outputDir string
 	// out receives progress and failure messages.
 	out io.Writer
+	// archive replaces the file created in outputDir when set.
+	archive io.WriteCloser
 }
 
 type PprofParam struct {
@@ -78,9 +80,12 @@ func (s *InstanceState) fetchPprof(ctx context.Context, p *PprofParam, opts ppro
 
 	now := time.Now()
 	filePath := filepath.Join(opts.outputDir, fmt.Sprintf("bw_pprof_%s.%s.tar.gz", p.Type, now.Format("060102-150405")))
-	f, err := os.OpenFile(filePath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
-	if err != nil {
-		return err
+	f := opts.archive
+	if f == nil {
+		f, err = os.OpenFile(filePath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+		if err != nil {
+			return err
+		}
 	}
 
 	// Create new Writers for gzip and tar
@@ -211,9 +216,10 @@ func (s *InstanceState) fetchPprof(ctx context.Context, p *PprofParam, opts ppro
 	// closing flushes buffered data, so a failure here means a truncated archive
 	if err := closeAll(tw, gw, f); err != nil {
 		errs = append(errs, errors.Wrapf(err, "failed to finalize archive file %s", filePath))
+	} else {
+		fmt.Fprintf(opts.out, "pprof metrics fetch done, write to archive file %s\n", filePath)
 	}
 
-	fmt.Fprintf(opts.out, "pprof metrics fetch done, write to archive file %s\n", filePath)
 	if len(failedNodes) > 0 {
 		errs = append(errs, errors.Newf("failed to fetch %s pprof from %d node(s): %s", p.Type, len(failedNodes), strings.Join(failedNodes, ", ")))
 	}

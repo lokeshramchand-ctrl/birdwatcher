@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -15,6 +16,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -241,8 +243,9 @@ func TestGetPprofCommandSucceedsWithRaisedTimeout(t *testing.T) {
 	}
 
 	dir := t.TempDir()
-	_, err = runPprof(s, &PprofParam{Type: "heap", Port: port, Timeout: "10m"}, dir)
+	out, err := runPprof(s, &PprofParam{Type: "heap", Port: port, Timeout: "10m"}, dir)
 	require.NoError(t, err)
+	require.Contains(t, out, "pprof metrics fetch done")
 
 	files, err := os.ReadDir(dir)
 	require.NoError(t, err)
@@ -264,19 +267,79 @@ func TestGetPprofCommandRejectsInvalidTimeout(t *testing.T) {
 	}
 }
 
-// failingFile rejects every write and close, like a file on a full disk.
-type failingFile struct{}
+// failingFile accepts space bytes before rejecting writes, like a disk filling
+// up, and always fails to close.
+type failingFile struct{ space int }
 
-func (failingFile) Write([]byte) (int, error) { return 0, errors.New("disk full") }
-func (failingFile) Close() error              { return errors.New("close failed") }
+func (f *failingFile) Write(p []byte) (int, error) {
+	if len(p) > f.space {
+		return 0, errors.New("disk full")
+	}
+	f.space -= len(p)
+	return len(p), nil
+}
+
+func (f *failingFile) Close() error { return errors.New("close failed") }
 
 func TestCloseAllReportsArchiveErrors(t *testing.T) {
 	t.Parallel()
 
-	gw := gzip.NewWriter(failingFile{})
-	err := closeAll(tar.NewWriter(gw), gw, failingFile{})
+	gw := gzip.NewWriter(&failingFile{})
+	err := closeAll(tar.NewWriter(gw), gw, &failingFile{})
 	require.ErrorContains(t, err, "disk full")
 	require.ErrorContains(t, err, "close failed")
 
 	require.NoError(t, closeAll(gzip.NewWriter(io.Discard)))
+}
+
+func TestGetPprofCommandReportsArchiveFailure(t *testing.T) {
+	t.Parallel()
+
+	// random data does not compress, so archive size tracks payload size.
+	payload := make([]byte, 256<<10)
+	_, err := rand.Read(payload)
+	require.NoError(t, err)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write(payload)
+	}))
+	defer srv.Close()
+
+	addr := srv.Listener.Addr().String()
+	_, portStr, err := net.SplitHostPort(addr)
+	require.NoError(t, err)
+	port, err := strconv.ParseInt(portStr, 10, 64)
+	require.NoError(t, err)
+
+	cases := []struct {
+		name     string
+		space    int
+		archived int
+		wantErrs []string
+	}{
+		{"disk fills up on the second node", len(payload) * 3 / 2, 1, []string{"failed to write pprof: disk full", "failed to finalize archive file"}},
+		{"only close fails", len(payload) * 4, 2, []string{"failed to finalize archive file", "close failed"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			s := &InstanceState{
+				client: &pprofTestKV{sessions: []*models.Session{
+					{ServerID: 1, ServerName: "nodeA", Address: addr},
+					{ServerID: 2, ServerName: "nodeB", Address: addr},
+				}},
+				basePath: "by-dev/meta",
+			}
+
+			var out bytes.Buffer
+			err := s.fetchPprof(context.Background(), &PprofParam{Type: "heap", Port: port, Timeout: defaultPprofTimeout(t)}, pprofFetchOptions{
+				out:     &out,
+				archive: &failingFile{space: tc.space},
+			})
+			for _, want := range tc.wantErrs {
+				require.ErrorContains(t, err, want)
+			}
+			require.Equal(t, tc.archived, strings.Count(out.String(), "added into archive file"))
+			require.NotContains(t, out.String(), "pprof metrics fetch done")
+		})
+	}
 }
